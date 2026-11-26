@@ -1,0 +1,285 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Preferences.h>
+#include <Wire.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
+
+// --- Configurações de Rede ---
+const char* ssid = "my_eyes";
+const char* password = "12345678";
+
+// --- Pinos ---
+#define TRIG_PIN 5
+#define ECHO_PIN 18
+#define PIEZO_PIN 19
+
+// --- Objetos Globais ---
+WebServer server(80);
+Preferences prefs;
+Adafruit_MPU6050 mpu;
+
+// --- Variáveis de Configuração (Padrões) ---
+int configDistancia = 50; // cm
+bool modoEspera = false;  
+int piezoFrequencia = 1000; // Hz
+int piezoVolume = 50;     // 0-100 (duty cycle)
+int limiarInatividade = 30; // minutos 
+
+// --- Variáveis de Monitoramento de Atividade ---
+struct DadosHora {
+  uint32_t segundosMovimento;
+  uint32_t segundosParado;
+};
+DadosHora historicoDiario[24];
+int horaAtual = 0;
+unsigned long ultimoSegundo = 0;
+float magnitudeAnterior = 0;
+const float LIMIAR_MOVIMENTO = 1.5; 
+
+// --- Variáveis de controle do tempo ---
+unsigned long ultimoEnvioRelatorio = 0;
+const unsigned long INTERVALO_RELATORIO = 60000; // 1 minuto
+bool mpuOk = false;
+
+// --- Função Auxiliar de PWM (Para a nova API do ESP32) ---
+void atualizarPWM(int freq) {
+  // Se a frequência for 0, desliga o som
+  if (freq <= 0) {
+    ledcWrite(PIEZO_PIN, 0);
+    return;
+  }
+  
+  // A nova API unifica a configuração do pino, frequência e resolução
+  // ledcAttach(pino, frequencia, resolucao_bits)
+  ledcAttach(PIEZO_PIN, freq, 8); 
+  
+  // Converte o volume (0-100) para o duty cycle (0-255, pois a resolução é 8 bits)
+  int dutyCycle = map(piezoVolume, 0, 100, 0, 255);
+  ledcWrite(PIEZO_PIN, dutyCycle);
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  // 1. Inicializa Preferências (NVS)
+  prefs.begin("myeyes", false);
+  carregarConfiguracoes();
+  carregarHistorico(); 
+
+  // 2. Inicializa Sensores e Atuadores
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  
+  // Configura Piezo (PWM) - Inicializa silencioso
+  ledcAttach(PIEZO_PIN, piezoFrequencia, 8);
+  ledcWrite(PIEZO_PIN, 0); 
+
+  // Inicializa MPU-6050
+  Wire.begin(21, 22); // Especifica SDA e SCL para o ESP32
+  if (!mpu.begin()) {
+    Serial.println("Falha ao encontrar MPU6050. Verifique a conexão I2C.");
+    mpuOk = false;
+  } else {
+    mpu.setAccelerometerRange(MPU6050_RANGE_2_G);
+    mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+    Serial.println("MPU6050 OK");
+    mpuOk = true;
+  }
+
+  // 3. Conecta ao Wi-Fi
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("");
+  Serial.print("IP: ");
+  Serial.println(WiFi.localIP());
+
+  // 4. Configura Rotas do Servidor Web
+  configurarRotas();
+
+  // 5. Inicia Servidor
+  server.begin();
+  Serial.println("Servidor HTTP iniciado");
+
+  horaAtual = 0; 
+  ultimoSegundo = millis();
+}
+
+void loop() {
+  server.handleClient();
+  
+  // Lê o sensor ultrassônico a cada 100ms
+  static unsigned long ultimoUltrassom = 0;
+  if (millis() - ultimoUltrassom > 100) {
+    float distancia = lerDistancia();
+    if (distancia > 0 && distancia < configDistancia) {
+      tocarAlerta();
+    }
+    ultimoUltrassom = millis();
+  }
+
+  // Lê o MPU e atualiza o histórico a cada segundo
+  if (millis() - ultimoSegundo >= 1000) {
+    atualizarAtividade();
+    ultimoSegundo = millis();
+    
+    // Muda a hora a cada 3600 segundos (simulação)
+    static unsigned long contadorSegundos = 0;
+    contadorSegundos++;
+    if (contadorSegundos >= 3600) {
+      horaAtual = (horaAtual + 1) % 24;
+      contadorSegundos = 0;
+      salvarHistorico(); 
+    }
+  }
+
+  // Salva o histórico periodicamente (a cada minuto)
+  if (millis() - ultimoEnvioRelatorio > INTERVALO_RELATORIO) {
+    salvarHistorico();
+    ultimoEnvioRelatorio = millis();
+  }
+}
+
+// --- Funções Auxiliares ---
+
+void carregarConfiguracoes() {
+  configDistancia = prefs.getInt("distancia", 50);
+  modoEspera = prefs.getBool("modoEspera", false);
+  piezoFrequencia = prefs.getInt("freq", 1000);
+  piezoVolume = prefs.getInt("volume", 50);
+  limiarInatividade = prefs.getInt("limiarInatividade", 30);
+}
+
+void carregarHistorico() {
+  size_t tamanho = prefs.getBytesLength("historico");
+  if (tamanho == sizeof(historicoDiario)) {
+    prefs.getBytes("historico", historicoDiario, tamanho);
+  } else {
+    memset(historicoDiario, 0, sizeof(historicoDiario));
+  }
+}
+
+void salvarHistorico() {
+  prefs.putBytes("historico", historicoDiario, sizeof(historicoDiario));
+}
+
+float lerDistancia() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  
+  long duracao = pulseIn(ECHO_PIN, HIGH, 30000); 
+  if (duracao == 0) return -1;
+  
+  float distancia = duracao * 0.0343 / 2;
+  return distancia;
+}
+
+void tocarAlerta() {
+  if (modoEspera && lerDistancia() > 20) {
+    return; 
+  }
+  
+  // Ativa o som com a frequência e volume atuais
+  atualizarPWM(piezoFrequencia);
+  
+  delay(200); // Duração do bipe
+  
+  // Desliga o som
+  ledcWrite(PIEZO_PIN, 0); 
+}
+
+void atualizarAtividade() {
+  if (!mpuOk) return;
+
+  sensors_event_t a, g, temp;
+  mpu.getEvent(&a, &g, &temp);
+  
+  float magnitude = sqrt(a.acceleration.x * a.acceleration.x + 
+                          a.acceleration.y * a.acceleration.y + 
+                          a.acceleration.z * a.acceleration.z);
+  
+  bool movimentoDetectado = abs(magnitude - magnitudeAnterior) > LIMIAR_MOVIMENTO;
+  magnitudeAnterior = magnitude;
+  
+  if (movimentoDetectado) {
+    historicoDiario[horaAtual].segundosMovimento++;
+  } else {
+    historicoDiario[horaAtual].segundosParado++;
+  }
+}
+
+void configurarRotas() {
+  server.on("/status", HTTP_GET, []() {
+    String json = "{";
+    json += "\"distancia\":" + String(configDistancia) + ",";
+    json += "\"modoEspera\":" + String(modoEspera ? "true" : "false") + ",";
+    json += "\"freq\":" + String(piezoFrequencia) + ",";
+    json += "\"volume\":" + String(piezoVolume) + ",";
+    json += "\"limiarInatividade\":" + String(limiarInatividade);
+    json += "}";
+    server.send(200, "application/json", json);
+  });
+
+  server.on("/relatorio", HTTP_GET, []() {
+    String json = "{\"horas\":[";
+    for (int i = 0; i < 24; i++) {
+      int minMov = historicoDiario[i].segundosMovimento / 60;
+      int minParado = historicoDiario[i].segundosParado / 60;
+      json += "{\"hora\":" + String(i) + ",\"movimento\":" + String(minMov) + ",\"parado\":" + String(minParado) + "}";
+      if (i < 23) json += ",";
+    }
+    json += "]}";
+    server.send(200, "application/json", json);
+  });
+
+  server.on("/config/distancia", HTTP_POST, []() {
+    if (server.hasArg("valor")) {
+      configDistancia = server.arg("valor").toInt();
+      prefs.putInt("distancia", configDistancia);
+      server.send(200, "text/plain", "OK");
+    } else {
+      server.send(400, "text/plain", "Faltando parametro 'valor'");
+    }
+  });
+
+  server.on("/config/modo-espera", HTTP_POST, []() {
+    if (server.hasArg("valor")) {
+      modoEspera = (server.arg("valor") == "true" || server.arg("valor") == "1");
+      prefs.putBool("modoEspera", modoEspera);
+      server.send(200, "text/plain", "OK");
+    } else {
+      server.send(400, "text/plain", "Faltando parametro 'valor'");
+    }
+  });
+
+  server.on("/config/piezo", HTTP_POST, []() {
+    if (server.hasArg("freq")) {
+      piezoFrequencia = server.arg("freq").toInt();
+      prefs.putInt("freq", piezoFrequencia);
+      atualizarPWM(piezoFrequencia); // Reconfigura o canal com a nova API
+    }
+    if (server.hasArg("volume")) {
+      piezoVolume = server.arg("volume").toInt();
+      prefs.putInt("volume", piezoVolume);
+      atualizarPWM(piezoFrequencia); // Reaplica o PWM com o novo volume
+    }
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.on("/config/limiar", HTTP_POST, []() {
+    if (server.hasArg("valor")) {
+      limiarInatividade = server.arg("valor").toInt();
+      prefs.putInt("limiarInatividade", limiarInatividade);
+      server.send(200, "text/plain", "OK");
+    } else {
+      server.send(400, "text/plain", "Faltando parametro 'valor'");
+    }
+  });
+}
